@@ -1,0 +1,5 @@
+*.tsv
+*.log
+*.bak
+__pycache__/
+build/
