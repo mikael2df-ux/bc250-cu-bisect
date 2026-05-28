@@ -492,8 +492,11 @@ install_freq_exporter() {
     echo "  MangoHud's built-in cpu_stats reads /proc/cpuinfo, which on BC-250"
     echo "  reports nonsense (frequency stuck at 1555 MHz, no vcore). This step"
     echo "  installs a tiny daemon that polls SMU once a second and writes the"
-    echo "  current max core freq and CPU vcore to /run/bc250/{mhz,vcore},"
-    echo "  ready to be picked up by MangoHud via custom_text/exec."
+    echo "  current max core freq and CPU vcore to a per-user cache, ready to"
+    echo "  be picked up by MangoHud via custom_text/exec."
+    echo ""
+    echo "  Output dir lives under \$USER/.cache/bc250/ so it's also visible"
+    echo "  inside Proton/Steam pressure-vessel sandboxes (which hide /run)."
     echo ""
     if ! command -v bc250-detect >/dev/null 2>&1; then
         warn "bc250_smu_oc not installed — run Step 4 first or skip."
@@ -506,14 +509,25 @@ install_freq_exporter() {
         return
     fi
 
+    local target_user="${SUDO_USER:-$USER}"
+    local target_home
+    target_home="$(getent passwd "$target_user" | cut -d: -f6)"
+    if [[ -z "$target_home" || ! -d "$target_home" ]]; then
+        err "Cannot resolve home directory for user '$target_user'."
+        return
+    fi
+    local out_dir="$target_home/.cache/bc250"
+    log "Output dir: $out_dir  (user=$target_user)"
+
     log "Writing /usr/local/bin/bc250-freqd..."
     sudo tee /usr/local/bin/bc250-freqd >/dev/null << 'FREQDEOF'
 #!/usr/bin/env python3
 """BC-250 frequency exporter for MangoHud.
 
 Polls SMU once per second and writes "<max_active_freq> MHz <vcore> mV"
-to /run/bc250/freq. Inactive cores (3, 7 on typical SKU) sit at ~1555 MHz
-and are naturally excluded by taking the max across all 8 cores.
+to $BC250_OUT_DIR (default /run/bc250). The systemd unit overrides this
+to a path inside the user's home so Proton's pressure-vessel sandbox can
+see it.
 """
 import os
 import sys
@@ -523,7 +537,7 @@ import tempfile
 
 from bc250_smu import Bc250Smu
 
-OUT_DIR = "/run/bc250"
+OUT_DIR = os.environ.get("BC250_OUT_DIR", "/run/bc250")
 OUT_FILE = OUT_DIR + "/freq"
 OUT_MHZ = OUT_DIR + "/mhz"
 OUT_VCORE = OUT_DIR + "/vcore"
@@ -579,16 +593,16 @@ FREQDEOF
     sudo chmod +x /usr/local/bin/bc250-freqd
 
     log "Writing /etc/systemd/system/bc250-freqd.service..."
-    sudo tee /etc/systemd/system/bc250-freqd.service >/dev/null << 'UNITEOF'
+    sudo tee /etc/systemd/system/bc250-freqd.service >/dev/null << UNITEOF
 [Unit]
 Description=BC-250 frequency/vcore exporter for MangoHud
 After=multi-user.target
 
 [Service]
 Type=simple
+Environment=BC250_OUT_DIR=$out_dir
+ExecStartPre=/usr/bin/install -d -m 0755 -o $target_user -g $target_user $out_dir
 ExecStart=/usr/bin/python3 /usr/local/bin/bc250-freqd
-RuntimeDirectory=bc250
-RuntimeDirectoryMode=0755
 Restart=on-failure
 RestartSec=2
 
@@ -602,25 +616,24 @@ UNITEOF
     if systemctl is-active --quiet bc250-freqd.service; then
         log "bc250-freqd active. Current readings:"
         sleep 1
-        echo "    $(cat /run/bc250/freq 2>/dev/null || echo '<no output yet>')"
+        echo "    $(cat "$out_dir/freq" 2>/dev/null || echo '<no output yet>')"
     else
         warn "bc250-freqd not active. Check: journalctl -u bc250-freqd -n 30"
     fi
 
     echo ""
     log "Add this to ~/.config/MangoHud/MangoHud.conf (right after cpu_power line):"
-    cat << 'HUDHINT'
+    cat << HUDHINT
     custom_text=CPU Freq
-    exec=cat /run/bc250/mhz
+    exec=cat $out_dir/mhz
     custom_text=CPU Vcore
-    exec=cat /run/bc250/vcore
+    exec=cat $out_dir/vcore
 HUDHINT
     echo ""
-    if [[ -f "$HOME/.config/MangoHud/MangoHud.conf" ]] \
-       && ! grep -q '/run/bc250/mhz' "$HOME/.config/MangoHud/MangoHud.conf"; then
+    local cfg="$target_home/.config/MangoHud/MangoHud.conf"
+    if [[ -f "$cfg" ]] && ! grep -q "$out_dir/mhz" "$cfg"; then
         if ask "Patch existing MangoHud.conf now (insert after cpu_power)?" Y; then
-            sed -i '/^cpu_power$/a custom_text=CPU Freq\nexec=cat /run/bc250/mhz\ncustom_text=CPU Vcore\nexec=cat /run/bc250/vcore' \
-                "$HOME/.config/MangoHud/MangoHud.conf"
+            sudo -u "$target_user" sed -i "/^cpu_power\$/a custom_text=CPU Freq\nexec=cat $out_dir/mhz\ncustom_text=CPU Vcore\nexec=cat $out_dir/vcore" "$cfg"
             log "MangoHud.conf patched."
         fi
     fi
